@@ -11,6 +11,8 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// Modified in 2026 for Subaru AMR: added a publisher for startup readiness.
 
 #ifndef RM_DRIVER__RM_DRIVER_H_
 #define RM_DRIVER__RM_DRIVER_H_
@@ -872,6 +874,7 @@ private:
   rclcpp::TimerBase::SharedPtr Udp_Timer;  // UDP定时器
   rclcpp::TimerBase::SharedPtr Heart_Timer;  // 心跳定时器，检查断开情况
   /*****************************************************UDP数据发布话题************************************************/
+  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr startup_ready_pub_;
   rclcpp::Publisher < sensor_msgs::msg::JointState > ::SharedPtr Joint_Position_Result;  // 关节当前状态发布器
   rclcpp::Publisher < geometry_msgs::msg::Pose > ::SharedPtr Arm_Position_Result;  // 末端位姿当前状态发布器
   rclcpp::Publisher < rm_ros_interfaces::msg::Sixforce > ::SharedPtr Six_Force_Result;  // 六维力发布器

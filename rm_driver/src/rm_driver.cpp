@@ -11,14 +11,37 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// Modified in 2026 for Subaru AMR: added startup readiness reporting and
+// command gating while the GUI initializes the robot.
 
 
 #include "rm_driver/rm_driver.h"
+
+#include <atomic>
+#include <cmath>
+#include <cstdlib>
+#include <fstream>
 
 using namespace std::chrono_literals;
 
 namespace
 {
+template<typename Message>
+auto after_amr_startup(void (RmArm::* callback)(Message), RmArm * arm)
+{
+  return [callback, arm](Message message) {
+    const char * permit = std::getenv("SUBARU_AMR_STARTUP_PERMIT");
+    if (permit && *permit && !std::ifstream(permit).good()) {
+      return;
+    }
+    (arm->*callback)(message);
+  };
+}
+
+using SteadyClock = std::chrono::steady_clock;
+std::atomic<SteadyClock::duration::rep> healthy_udp_at{0};
+
 volatile sig_atomic_t hangup_requested = 0;
 std::mutex arm_lifecycle_mutex;
 bool rm_api_initialized = false;
@@ -3381,6 +3404,15 @@ void RmArm::Arm_Get_Force_Data_Callback(const std_msgs::msg::Empty::SharedPtr ms
 
 void Udp_Robot_Status_Callback(rm_realtime_arm_joint_state_t data)
 {
+  bool healthy = data.err.err_len == 0;
+  const int joint_count = arm_dof_g == 7 ? 7 : 6;
+  for (int index = 0; index < joint_count; ++index) {
+    healthy = healthy && data.joint_status.joint_err_code[index] == 0
+      && data.joint_status.joint_en_flag[index]
+      && std::isfinite(data.joint_status.joint_position[index]);
+  }
+  healthy_udp_at.store(healthy ? SteadyClock::now().time_since_epoch().count() : 0);
+
   for (int i = 0; i < 6; i++) {
     Udp_RM_Joint.joint[i] = data.joint_status.joint_position[i];
     Udp_RM_Joint.err_flag[i] = data.joint_status.joint_err_code[i];
@@ -3480,6 +3512,13 @@ void Udp_Robot_Status_Callback(rm_realtime_arm_joint_state_t data)
 
 void UdpPublisherNode::udp_timer_callback()
 {
+  if (startup_ready_pub_) {
+    const auto last = SteadyClock::duration(healthy_udp_at.load());
+    std_msgs::msg::Bool ready;
+    ready.data = connect_state == 0 && last != SteadyClock::duration::zero() &&
+      SteadyClock::now().time_since_epoch() - last < 200ms;
+    startup_ready_pub_->publish(ready);
+  }
   if (connect_state == 0) {
     // Rm_Api.Service_Realtime_Arm_Joint_State(Udp_RobotStatuscallback);
     Rm_Api.rm_realtime_arm_state_call_back(Udp_Robot_Status_Callback);
@@ -3736,6 +3775,10 @@ UdpPublisherNode::UdpPublisherNode()
     std::chrono::milliseconds(500),
     std::bind(&UdpPublisherNode::heart_timer_callback, this), callback_group_time2_);
   /********************************************************************UDP传输数据**********************************************************/
+  if (std::getenv("SUBARU_AMR_STARTUP_PERMIT")) {
+    startup_ready_pub_ = this->create_publisher<std_msgs::msg::Bool>(
+      "rm_driver/startup_ready", 1);
+  }
   Joint_Position_Result = this->create_publisher<sensor_msgs::msg::JointState>("joint_states", 10);  // 发布当前的关节角度
   Arm_Position_Result = this->create_publisher<geometry_msgs::msg::Pose>(
     "rm_driver/udp_arm_position", 10);  // 发布当前的关节姿态
@@ -3972,7 +4015,7 @@ RmArm::RmArm()
     "rm_driver/set_realtime_push_result", rclcpp::ParametersQoS());
   Set_Realtime_Push_Cmd = this->create_subscription<rm_ros_interfaces::msg::Setrealtimepush>(
     "rm_driver/set_realtime_push_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Arm_Set_Realtime_Push_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Arm_Set_Realtime_Push_Callback, this),
     sub_opt2);
 /******************************************************************************end*******************************************************************/
 
@@ -3983,7 +4026,7 @@ RmArm::RmArm()
     rclcpp::ParametersQoS());
   MoveJ_Cmd = this->create_subscription<rm_ros_interfaces::msg::Movej>(
     "rm_driver/movej_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Arm_MoveJ_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Arm_MoveJ_Callback, this),
     sub_opt4);
   /****************************************MoveL运动控制*************************************/
   MoveL_Cmd_Result = this->create_publisher<std_msgs::msg::Bool>(
@@ -3991,13 +4034,13 @@ RmArm::RmArm()
     rclcpp::ParametersQoS());
   MoveL_Cmd = this->create_subscription<rm_ros_interfaces::msg::Movel>(
     "rm_driver/movel_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Arm_MoveL_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Arm_MoveL_Callback, this),
     sub_opt4);
   MoveL_offset_Cmd_Result = this->create_publisher<std_msgs::msg::Bool>(
     "rm_driver/movel_offset_result", rclcpp::ParametersQoS());
   MoveL_offset_Cmd = this->create_subscription<rm_ros_interfaces::msg::Moveloffset>(
     "rm_driver/movel_offset_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Arm_MoveL_Offset_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Arm_MoveL_Offset_Callback, this),
     sub_opt4);
   /****************************************MoveC运动控制*************************************/
   MoveC_Cmd_Result = this->create_publisher<std_msgs::msg::Bool>(
@@ -4005,25 +4048,25 @@ RmArm::RmArm()
     rclcpp::ParametersQoS());
   MoveC_Cmd = this->create_subscription<rm_ros_interfaces::msg::Movec>(
     "rm_driver/movec_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Arm_MoveC_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Arm_MoveC_Callback, this),
     sub_opt4);
   /******************************************角度透传*****************************************/
   Movej_CANFD_Cmd = this->create_subscription<rm_ros_interfaces::msg::Jointpos>(
     "rm_driver/movej_canfd_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Arm_Movej_CANFD_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Arm_Movej_CANFD_Callback, this),
     sub_opt4);
   Movej_CANFD_Custom_Cmd = this->create_subscription<rm_ros_interfaces::msg::Jointposcustom>(
     "rm_driver/movej_canfd_custom_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Arm_Movej_CANFD_Custom_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Arm_Movej_CANFD_Custom_Callback, this),
     sub_opt4);
   /*******************************************位姿透传****************************************/
   Movep_CANFD_Cmd = this->create_subscription<rm_ros_interfaces::msg::Cartepos>(
     "rm_driver/movep_canfd_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Arm_Movep_CANFD_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Arm_Movep_CANFD_Callback, this),
     sub_opt4);
   Movep_CANFD_Custom_Cmd = this->create_subscription<rm_ros_interfaces::msg::Carteposcustom>(
     "rm_driver/movep_canfd_custom_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Arm_Movep_CANFD_Custom_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Arm_Movep_CANFD_Custom_Callback, this),
     sub_opt4);
   /****************************************MoveJ_P运动控制*************************************/
   MoveJ_P_Cmd_Result = this->create_publisher<std_msgs::msg::Bool>(
@@ -4031,7 +4074,7 @@ RmArm::RmArm()
     rclcpp::ParametersQoS());
   MoveJ_P_Cmd = this->create_subscription<rm_ros_interfaces::msg::Movejp>(
     "rm_driver/movej_p_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Arm_MoveJ_P_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Arm_MoveJ_P_Callback, this),
     sub_opt4);
   /***********************************************轨迹急停****************************************/
   Move_Stop_Cmd_Result = this->create_publisher<std_msgs::msg::Bool>(
@@ -4061,7 +4104,7 @@ RmArm::RmArm()
     "rm_driver/set_arm_continue_result", rclcpp::ParametersQoS());
   Set_Arm_Continue_Cmd = this->create_subscription<std_msgs::msg::Empty>(
     "rm_driver/set_arm_continue_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Set_Arm_Continue_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Set_Arm_Continue_Callback, this),
     sub_opt2);
 
 /******************************************************************************end*******************************************************************/
@@ -4072,21 +4115,21 @@ RmArm::RmArm()
     "rm_driver/set_joint_teach_result", rclcpp::ParametersQoS());
   Set_Joint_Teach_Cmd = this->create_subscription<rm_ros_interfaces::msg::Jointteach>(
     "rm_driver/set_joint_teach_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Set_Joint_Teach_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Set_Joint_Teach_Callback, this),
     sub_opt4);
   /*********************************************************位置示教*****************************************************************/
   Set_Pos_Teach_Cmd_Result = this->create_publisher<std_msgs::msg::Bool>(
     "rm_driver/set_pos_teach_result", rclcpp::ParametersQoS());
   Set_Pos_Teach_Cmd = this->create_subscription<rm_ros_interfaces::msg::Posteach>(
     "rm_driver/set_pos_teach_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Set_Pos_Teach_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Set_Pos_Teach_Callback, this),
     sub_opt4);
   /*********************************************************姿态示教*****************************************************************/
   Set_Ort_Teach_Cmd_Result = this->create_publisher<std_msgs::msg::Bool>(
     "rm_driver/set_ort_teach_result", rclcpp::ParametersQoS());
   Set_Ort_Teach_Cmd = this->create_subscription<rm_ros_interfaces::msg::Ortteach>(
     "rm_driver/set_ort_teach_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Set_Ort_Teach_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Set_Ort_Teach_Callback, this),
     sub_opt4);
   /*********************************************************示教停止*****************************************************************/
   Set_Stop_Teach_Cmd_Result = this->create_publisher<std_msgs::msg::Bool>(
@@ -4158,19 +4201,19 @@ RmArm::RmArm()
     "rm_driver/set_run_trajectory_result", rclcpp::ParametersQoS());
   Set_Run_Trajectory_Cmd = this->create_subscription<std_msgs::msg::String>(
     "rm_driver/set_run_trajectory_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Set_Run_Trajectory_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Set_Run_Trajectory_Callback, this),
     sub_opt2);
   Delete_Trajectory_File_Result = this->create_publisher<std_msgs::msg::Bool>(
     "rm_driver/delete_trajectory_file_result", rclcpp::ParametersQoS());
   Delete_Trajectory_File_Cmd = this->create_subscription<std_msgs::msg::String>(
     "rm_driver/delete_trajectory_file_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Delete_Trajectory_File_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Delete_Trajectory_File_Callback, this),
     sub_opt2);
   Save_Trajectory_File_Result = this->create_publisher<std_msgs::msg::Bool>(
     "rm_driver/save_trajectory_file_result", rclcpp::ParametersQoS());
   Save_Trajectory_File_Cmd = this->create_subscription<std_msgs::msg::String>(
     "rm_driver/save_trajectory_file_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Save_Trajectory_File_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Save_Trajectory_File_Callback, this),
     sub_opt2);
 
   /************************************************************************Modbus相关(四代控制器)***************************************************************/
@@ -4179,7 +4222,7 @@ RmArm::RmArm()
     "rm_driver/set_controller_rs485_mode_result", rclcpp::ParametersQoS());
   Set_Controller_RS485_Mode_Cmd = this->create_subscription<rm_ros_interfaces::msg::RS485params>(
     "rm_driver/set_controller_rs485_mode_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Set_Controller_RS485_Mode_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Set_Controller_RS485_Mode_Callback, this),
     sub_opt5);
   /***********************************************************************查询控制器RS485模式(三四代共用)***********************************************************************/
   Get_Controller_RS485_Mode_v4_Result = this->create_publisher<rm_ros_interfaces::msg::RS485params>(
@@ -4211,7 +4254,7 @@ RmArm::RmArm()
     Add_Modbus_Tcp_Master_Cmd =
       this->create_subscription<rm_ros_interfaces::msg::Modbustcpmasterinfo>(
       "rm_driver/add_modbus_tcp_master_cmd", rclcpp::ParametersQoS(),
-      std::bind(&RmArm::Add_Modbus_Tcp_Master_Callback, this, std::placeholders::_1),
+      after_amr_startup(&RmArm::Add_Modbus_Tcp_Master_Callback, this),
       sub_opt5);
     /************************************************************************更新Modbus TCP主站***************************************************************/
     Update_Modbus_Tcp_Master_Result = this->create_publisher<std_msgs::msg::Bool>(
@@ -4219,14 +4262,14 @@ RmArm::RmArm()
     Update_Modbus_Tcp_Master_Cmd =
       this->create_subscription<rm_ros_interfaces::msg::Modbustcpmasterupdata>(
       "rm_driver/update_modbus_tcp_master_cmd", rclcpp::ParametersQoS(),
-      std::bind(&RmArm::Update_Modbus_Tcp_Master_Callback, this, std::placeholders::_1),
+      after_amr_startup(&RmArm::Update_Modbus_Tcp_Master_Callback, this),
       sub_opt5);
     /************************************************************************删除Modbus TCP主站***************************************************************/
     Delete_Modbus_Tcp_Master_Result = this->create_publisher<std_msgs::msg::Bool>(
       "rm_driver/delete_modbus_tcp_master_result", rclcpp::ParametersQoS());
     Delete_Modbus_Tcp_Master_Cmd = this->create_subscription<rm_ros_interfaces::msg::Mastername>(
       "rm_driver/delete_modbus_tcp_master_cmd", rclcpp::ParametersQoS(),
-      std::bind(&RmArm::Delete_Modbus_Tcp_Master_Callback, this, std::placeholders::_1),
+      after_amr_startup(&RmArm::Delete_Modbus_Tcp_Master_Callback, this),
       sub_opt5);
     /************************************************************************查询指定modbus主站*****************************************************************/
     Get_Modbus_Tcp_Master_Result =
@@ -4251,7 +4294,7 @@ RmArm::RmArm()
       "rm_driver/set_tool_rs485_mode_result", rclcpp::ParametersQoS());
     Set_Tool_RS485_Mode_Cmd = this->create_subscription<rm_ros_interfaces::msg::RS485params>(
       "rm_driver/set_tool_rs485_mode_cmd", rclcpp::ParametersQoS(),
-      std::bind(&RmArm::Set_Tool_RS485_Mode_Callback, this, std::placeholders::_1),
+      after_amr_startup(&RmArm::Set_Tool_RS485_Mode_Callback, this),
       sub_opt5);
   } else {
     // Set_Controller_RS485_Mode_Cmd = this->create_subscription<rm_ros_interfaces::msg::RS485params>("rm_driver/set_controller_rs485_mode_cmd",rclcpp::ParametersQoS(),
@@ -4261,20 +4304,20 @@ RmArm::RmArm()
       "rm_driver/close_controller_rtu_modbus_result", rclcpp::ParametersQoS());
     Close_Controller_RS485_Modbus_Cmd = this->create_subscription<std_msgs::msg::UInt16>(
       "rm_driver/close_controller_rtu_modbus_cmd", rclcpp::ParametersQoS(),
-      std::bind(&RmArm::Close_Controller_RS485_Modbus_Callback, this, std::placeholders::_1),
+      after_amr_startup(&RmArm::Close_Controller_RS485_Modbus_Callback, this),
       sub_opt5);
     Set_Controller_Tcp_Modbus_Result = this->create_publisher<std_msgs::msg::Bool>(
       "rm_driver/set_controller_tcp_mode_result", rclcpp::ParametersQoS());
     Set_Controller_Tcp_Modbus_Cmd =
       this->create_subscription<rm_ros_interfaces::msg::Modbustcpmasterinfo>(
       "rm_driver/set_controller_tcp_mode_cmd", rclcpp::ParametersQoS(),
-      std::bind(&RmArm::Set_Controller_Tcp_Mode_Callback, this, std::placeholders::_1),
+      after_amr_startup(&RmArm::Set_Controller_Tcp_Mode_Callback, this),
       sub_opt5);
     Close_Controller_Tcp_Modbus_Result = this->create_publisher<std_msgs::msg::Bool>(
       "rm_driver/close_controller_tcp_modbus_result", rclcpp::ParametersQoS());
     Close_Controller_Tcp_Modbus_Cmd = this->create_subscription<std_msgs::msg::Empty>(
       "rm_driver/close_controller_tcp_modbus_cmd", rclcpp::ParametersQoS(),
-      std::bind(&RmArm::Close_Controller_Tcp_Modbus_Callback, this, std::placeholders::_1),
+      after_amr_startup(&RmArm::Close_Controller_Tcp_Modbus_Callback, this),
       sub_opt5);
   }
 
@@ -4284,7 +4327,7 @@ RmArm::RmArm()
   Read_Modbus_RTU_Coils_Cmd =
     this->create_subscription<rm_ros_interfaces::msg::Modbusrtureadparams>(
     "rm_driver/read_modbus_rtu_coils_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Read_Modbus_RTU_Coils_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Read_Modbus_RTU_Coils_Callback, this),
     sub_opt2);
   /***********************************************************************Modbus RTU协议写线圈***********************************************************************/
   Write_Modbus_RTU_Coils_Result = this->create_publisher<std_msgs::msg::Bool>(
@@ -4292,7 +4335,7 @@ RmArm::RmArm()
   Write_Modbus_RTU_Coils_Cmd =
     this->create_subscription<rm_ros_interfaces::msg::Modbusrtuwriteparams>(
     "rm_driver/write_modbus_rtu_coils_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Write_Modbus_RTU_Coils_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Write_Modbus_RTU_Coils_Callback, this),
     sub_opt2);
   /***********************************************************************Modbus RTU协议读离散量输入***********************************************************************/
   Read_Modbus_RTU_Input_Status_Result =
@@ -4301,7 +4344,7 @@ RmArm::RmArm()
   Read_Modbus_RTU_Input_Status_Cmd =
     this->create_subscription<rm_ros_interfaces::msg::Modbusrtureadparams>(
     "rm_driver/read_modbus_rtu_input_status_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Read_Modbus_RTU_Input_Status_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Read_Modbus_RTU_Input_Status_Callback, this),
     sub_opt2);
   /***********************************************************************Modbus RTU协议读保持寄存器***********************************************************************/
   Read_Modbus_RTU_Holding_Registers_Result =
@@ -4310,7 +4353,7 @@ RmArm::RmArm()
   Read_Modbus_RTU_Holding_Registers_Cmd =
     this->create_subscription<rm_ros_interfaces::msg::Modbusrtureadparams>(
     "rm_driver/read_modbus_rtu_holding_registers_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Read_Modbus_RTU_Holding_Registers_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Read_Modbus_RTU_Holding_Registers_Callback, this),
     sub_opt2);
   /***********************************************************************Modbus RTU协议写保持寄存器***********************************************************************/
   Write_Modbus_RTU_Registers_Result = this->create_publisher<std_msgs::msg::Bool>(
@@ -4318,7 +4361,7 @@ RmArm::RmArm()
   Write_Modbus_RTU_Registers_Cmd =
     this->create_subscription<rm_ros_interfaces::msg::Modbusrtuwriteparams>(
     "rm_driver/write_modbus_rtu_registers_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Write_Modbus_RTU_Registers_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Write_Modbus_RTU_Registers_Callback, this),
     sub_opt2);
   /***********************************************************************Modbus RTU协议读输入寄存器***********************************************************************/
   Read_Modbus_RTU_Input_Registers_Result =
@@ -4327,7 +4370,7 @@ RmArm::RmArm()
   Read_Modbus_RTU_Input_Registers_Cmd =
     this->create_subscription<rm_ros_interfaces::msg::Modbusrtureadparams>(
     "rm_driver/read_modbus_rtu_input_registers_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Read_Modbus_RTU_Input_Registers_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Read_Modbus_RTU_Input_Registers_Callback, this),
     sub_opt2);
 
 
@@ -4337,7 +4380,7 @@ RmArm::RmArm()
   Read_Modbus_TCP_Coils_Cmd =
     this->create_subscription<rm_ros_interfaces::msg::Modbustcpreadparams>(
     "rm_driver/read_modbus_tcp_coils_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Read_Modbus_TCP_Coils_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Read_Modbus_TCP_Coils_Callback, this),
     sub_opt2);
   /***********************************************************************Modbus TCP协议写线圈***********************************************************************/
   Write_Modbus_TCP_Coils_Result = this->create_publisher<std_msgs::msg::Bool>(
@@ -4345,7 +4388,7 @@ RmArm::RmArm()
   Write_Modbus_TCP_Coils_Cmd =
     this->create_subscription<rm_ros_interfaces::msg::Modbustcpwriteparams>(
     "rm_driver/write_modbus_tcp_coils_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Write_Modbus_TCP_Coils_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Write_Modbus_TCP_Coils_Callback, this),
     sub_opt2);
   /***********************************************************************Modbus TCP协议读离散量输入***********************************************************************/
   Read_Modbus_TCP_Input_Status_Result =
@@ -4354,7 +4397,7 @@ RmArm::RmArm()
   Read_Modbus_TCP_Input_Status_Cmd =
     this->create_subscription<rm_ros_interfaces::msg::Modbustcpreadparams>(
     "rm_driver/read_modbus_tcp_input_status_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Read_Modbus_TCP_Input_Status_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Read_Modbus_TCP_Input_Status_Callback, this),
     sub_opt2);
   /***********************************************************************Modbus TCP协议读保持寄存器***********************************************************************/
   Read_Modbus_TCP_Holding_Registers_Result =
@@ -4363,7 +4406,7 @@ RmArm::RmArm()
   Read_Modbus_TCP_Holding_Registers_Cmd =
     this->create_subscription<rm_ros_interfaces::msg::Modbustcpreadparams>(
     "rm_driver/read_modbus_tcp_holding_registers_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Read_Modbus_TCP_Holding_Registers_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Read_Modbus_TCP_Holding_Registers_Callback, this),
     sub_opt2);
   /***********************************************************************Modbus TCP协议写保持寄存器***********************************************************************/
   Write_Modbus_TCP_Registers_Result = this->create_publisher<std_msgs::msg::Bool>(
@@ -4371,7 +4414,7 @@ RmArm::RmArm()
   Write_Modbus_TCP_Registers_Cmd =
     this->create_subscription<rm_ros_interfaces::msg::Modbustcpwriteparams>(
     "rm_driver/write_modbus_tcp_registers_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Write_Modbus_TCP_Registers_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Write_Modbus_TCP_Registers_Callback, this),
     sub_opt2);
   /***********************************************************************Modbus TCP协议读输入寄存器***********************************************************************/
   Read_Modbus_TCP_Input_Registers_Result =
@@ -4380,7 +4423,7 @@ RmArm::RmArm()
   Read_Modbus_TCP_Input_Registers_Cmd =
     this->create_subscription<rm_ros_interfaces::msg::Modbustcpreadparams>(
     "rm_driver/read_modbus_tcp_input_registers_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Read_Modbus_TCP_Input_Registers_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Read_Modbus_TCP_Input_Registers_Callback, this),
     sub_opt2);
 
   /***********************************************************************文件下发***********************************************************************/
@@ -4389,7 +4432,7 @@ RmArm::RmArm()
     rclcpp::ParametersQoS());
   Send_Project_Cmd = this->create_subscription<rm_ros_interfaces::msg::Sendproject>(
     "rm_driver/send_project_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Send_Project_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Send_Project_Callback, this),
     sub_opt2);
   /***********************************************************************查询在线编程运行状态***********************************************************************/
   Get_Program_Run_State_Result = this->create_publisher<rm_ros_interfaces::msg::Programrunstate>(
@@ -4407,7 +4450,7 @@ RmArm::RmArm()
     "rm_driver/start_force_position_move_result", rclcpp::ParametersQoS());
   Start_Force_Position_Move_Cmd = this->create_subscription<std_msgs::msg::Empty>(
     "rm_driver/start_force_position_move_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Arm_Start_Force_Position_Move_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Arm_Start_Force_Position_Move_Callback, this),
     sub_opt2);
   /********************************************************关闭力位混合*******************************************************************/
   Stop_Force_Position_Move_Result = this->create_publisher<std_msgs::msg::Bool>(
@@ -4420,25 +4463,25 @@ RmArm::RmArm()
   Force_Position_Move_Joint_Cmd =
     this->create_subscription<rm_ros_interfaces::msg::Forcepositionmovejoint>(
     "rm_driver/force_position_move_joint_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Arm_Force_Position_Move_Joint_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Arm_Force_Position_Move_Joint_Callback, this),
     sub_opt4);
   /********************************************************位姿透传力位混合*****************************************************************/
   Force_Position_Move_Pose_Cmd =
     this->create_subscription<rm_ros_interfaces::msg::Forcepositionmovepose>(
     "rm_driver/force_position_move_pose_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Arm_Force_Position_Move_Pose_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Arm_Force_Position_Move_Pose_Callback, this),
     sub_opt4);
   /********************************************************位姿透传力位补偿*****************************************************************/
   Force_Position_Move_Cmd = this->create_subscription<rm_ros_interfaces::msg::Forcepositionmove>(
     "rm_driver/force_position_move_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Arm_Force_Position_Move_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Arm_Force_Position_Move_Callback, this),
     sub_opt4);
   /********************************************************设置力位混合控制*******************************************************************/
   Set_Force_Postion_Result = this->create_publisher<std_msgs::msg::Bool>(
     "rm_driver/set_force_postion_result", rclcpp::ParametersQoS());
   Set_Force_Postion_Cmd = this->create_subscription<rm_ros_interfaces::msg::Setforceposition>(
     "rm_driver/set_force_postion_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Arm_Set_Force_Postion_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Arm_Set_Force_Postion_Callback, this),
     sub_opt4);
   /********************************************************结束力位混合控制*******************************************************************/
   Stop_Force_Postion_Result = this->create_publisher<std_msgs::msg::Bool>(
@@ -4455,7 +4498,7 @@ RmArm::RmArm()
     "rm_driver/change_work_frame_result", rclcpp::ParametersQoS());
   Change_Work_Frame_Cmd = this->create_subscription<std_msgs::msg::String>(
     "rm_driver/change_work_frame_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Arm_Change_Work_Frame_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Arm_Change_Work_Frame_Callback, this),
     sub_opt2);
 
   /**********************************************************切换工具坐标系********************************************************************/
@@ -4463,7 +4506,7 @@ RmArm::RmArm()
     "rm_driver/change_tool_frame_result", rclcpp::ParametersQoS());
   Change_Tool_Frame_Cmd = this->create_subscription<std_msgs::msg::String>(
     "rm_driver/change_tool_frame_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Arm_Change_Tool_Frame_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Arm_Change_Tool_Frame_Callback, this),
     sub_opt2);
 
   /**********************************************************获得工作坐标系********************************************************************/
@@ -4501,7 +4544,7 @@ RmArm::RmArm()
     "rm_driver/set_tool_voltage_result", rclcpp::ParametersQoS());
   Set_Tool_Voltage_Cmd = this->create_subscription<std_msgs::msg::UInt16>(
     "rm_driver/set_tool_voltage_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Arm_Set_Tool_Voltage_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Arm_Set_Tool_Voltage_Callback, this),
     sub_opt2);
   /*****************************************************************************end***************************************************************/
 
@@ -4510,7 +4553,7 @@ RmArm::RmArm()
     "rm_driver/set_joint_err_clear_result", rclcpp::ParametersQoS());
   Set_Joint_Err_Clear_Cmd = this->create_subscription<rm_ros_interfaces::msg::Jointerrclear>(
     "rm_driver/set_joint_err_clear_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Arm_Set_Joint_Err_Clear_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Arm_Set_Joint_Err_Clear_Callback, this),
     sub_opt2);
   /*****************************************************************************end***************************************************************/
 
@@ -4520,21 +4563,21 @@ RmArm::RmArm()
     "rm_driver/set_gripper_pick_on_result", rclcpp::ParametersQoS());
   Set_Gripper_Pick_On_Cmd = this->create_subscription<rm_ros_interfaces::msg::Gripperpick>(
     "rm_driver/set_gripper_pick_on_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Arm_Set_Gripper_Pick_On_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Arm_Set_Gripper_Pick_On_Callback, this),
     sub_opt3);
   /********************************************手爪力控夹取**********************************/
   Set_Gripper_Pick_Result = this->create_publisher<std_msgs::msg::Bool>(
     "rm_driver/set_gripper_pick_result", rclcpp::ParametersQoS());
   Set_Gripper_Pick_Cmd = this->create_subscription<rm_ros_interfaces::msg::Gripperpick>(
     "rm_driver/set_gripper_pick_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Arm_Set_Gripper_Pick_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Arm_Set_Gripper_Pick_Callback, this),
     sub_opt3);
   /*****************************************手爪到达指定位置**********************************/
   Set_Gripper_Position_Result = this->create_publisher<std_msgs::msg::Bool>(
     "rm_driver/set_gripper_position_result", rclcpp::ParametersQoS());
   Set_Gripper_Position_Cmd = this->create_subscription<rm_ros_interfaces::msg::Gripperset>(
     "rm_driver/set_gripper_position_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Arm_Set_Gripper_Position_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Arm_Set_Gripper_Position_Callback, this),
     sub_opt3);
 /*******************************************************************************end*****************************************************************/
 
@@ -4544,7 +4587,7 @@ RmArm::RmArm()
     "rm_driver/set_hand_posture_result", rclcpp::ParametersQoS());
   Set_Hand_Posture_Cmd = this->create_subscription<rm_ros_interfaces::msg::Handposture>(
     "rm_driver/set_hand_posture_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Arm_Set_Hand_Posture_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Arm_Set_Hand_Posture_Callback, this),
     sub_opt3);
   /***************************************设置灵巧手动作序列序号*********************************/
   Set_Hand_Seq_Result = this->create_publisher<std_msgs::msg::Bool>(
@@ -4552,42 +4595,42 @@ RmArm::RmArm()
     rclcpp::ParametersQoS());
   Set_Hand_Seq_Cmd = this->create_subscription<rm_ros_interfaces::msg::Handseq>(
     "rm_driver/set_hand_seq_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Arm_Set_Hand_Seq_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Arm_Set_Hand_Seq_Callback, this),
     sub_opt3);
   /*******************************************设置灵巧手角度************************************/
   Set_Hand_Angle_Result = this->create_publisher<std_msgs::msg::Bool>(
     "rm_driver/set_hand_angle_result", rclcpp::ParametersQoS());
   Set_Hand_Angle_Cmd = this->create_subscription<rm_ros_interfaces::msg::Handangle>(
     "rm_driver/set_hand_angle_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Arm_Set_Hand_Angle_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Arm_Set_Hand_Angle_Callback, this),
     sub_opt3);
   /*******************************************设置灵巧手速度************************************/
   Set_Hand_Speed_Result = this->create_publisher<std_msgs::msg::Bool>(
     "rm_driver/set_hand_speed_result", rclcpp::ParametersQoS());
   Set_Hand_Speed_Cmd = this->create_subscription<rm_ros_interfaces::msg::Handspeed>(
     "rm_driver/set_hand_speed_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Arm_Set_Hand_Speed_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Arm_Set_Hand_Speed_Callback, this),
     sub_opt3);
   /*******************************************设置灵巧手力度************************************/
   Set_Hand_Force_Result = this->create_publisher<std_msgs::msg::Bool>(
     "rm_driver/set_hand_force_result", rclcpp::ParametersQoS());
   Set_Hand_Force_Cmd = this->create_subscription<rm_ros_interfaces::msg::Handforce>(
     "rm_driver/set_hand_force_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Arm_Set_Hand_Force_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Arm_Set_Hand_Force_Callback, this),
     sub_opt3);
   /*******************************************设置灵巧手角度跟随************************************/
   Set_Hand_Follow_Angle_Result = this->create_publisher<std_msgs::msg::Bool>(
     "rm_driver/set_hand_follow_angle_result", rclcpp::ParametersQoS());
   Set_Hand_Follow_Angle_Cmd = this->create_subscription<rm_ros_interfaces::msg::Handangle>(
     "rm_driver/set_hand_follow_angle_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Arm_Set_Hand_Follow_Angle_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Arm_Set_Hand_Follow_Angle_Callback, this),
     sub_opt3);
   /*******************************************设置灵巧手姿势跟随************************************/
   Set_Hand_Follow_Pos_Result = this->create_publisher<std_msgs::msg::Bool>(
     "rm_driver/set_hand_follow_pos_result", rclcpp::ParametersQoS());
   Set_Hand_Follow_Pos_Cmd = this->create_subscription<rm_ros_interfaces::msg::Handangle>(
     "rm_driver/set_hand_follow_pos_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Arm_Set_Hand_Follow_Pos_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Arm_Set_Hand_Follow_Pos_Callback, this),
     sub_opt3);
 /*******************************************************************************end*****************************************************************/
 
@@ -4597,14 +4640,14 @@ RmArm::RmArm()
     "rm_driver/set_lift_speed_result", rclcpp::ParametersQoS());
   Set_Lift_Speed_Cmd = this->create_subscription<rm_ros_interfaces::msg::Liftspeed>(
     "rm_driver/set_lift_speed_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Arm_Set_Lift_Speed_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Arm_Set_Lift_Speed_Callback, this),
     sub_opt3);
   /****************************************设置升降机构高度**********************************/
   Set_Lift_Height_Result = this->create_publisher<std_msgs::msg::Bool>(
     "rm_driver/set_lift_height_result", rclcpp::ParametersQoS());
   Set_Lift_Height_Cmd = this->create_subscription<rm_ros_interfaces::msg::Liftheight>(
     "rm_driver/set_lift_height_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Arm_Set_Lift_Height_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Arm_Set_Lift_Height_Callback, this),
     sub_opt3);
   /****************************************获取升降机构状态**********************************/
   Get_Lift_State_Result = this->create_publisher<rm_ros_interfaces::msg::Liftstate>(
@@ -4621,14 +4664,14 @@ RmArm::RmArm()
     "rm_driver/set_expand_speed_result", rclcpp::ParametersQoS());
   Set_Expand_Speed_Cmd = this->create_subscription<std_msgs::msg::Int32>(
     "rm_driver/set_expand_speed_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Arm_Set_Expand_Speed_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Arm_Set_Expand_Speed_Callback, this),
     sub_opt3);
   /****************************************设置拓展关节高度**********************************/
   Set_Expand_Pos_Result = this->create_publisher<std_msgs::msg::Bool>(
     "rm_driver/set_expand_pos_result", rclcpp::ParametersQoS());
   Set_Expand_Pos_Cmd = this->create_subscription<rm_ros_interfaces::msg::Expandpos>(
     "rm_driver/set_expand_pos_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Arm_Set_Expand_Pos_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Arm_Set_Expand_Pos_Callback, this),
     sub_opt3);
   /****************************************获取拓展关节状态**********************************/
   Get_Expand_State_Result = this->create_publisher<rm_ros_interfaces::msg::Expandstate>(
@@ -4655,7 +4698,7 @@ RmArm::RmArm()
     "rm_driver/clear_force_data_result", rclcpp::ParametersQoS());
   Clear_Force_Data_Cmd = this->create_subscription<std_msgs::msg::Empty>(
     "rm_driver/clear_force_data_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Arm_Clear_Force_Data_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Arm_Clear_Force_Data_Callback, this),
     sub_opt2);
   /******************************************************获取六维力数据************************************************/
   /***************************************************传感器受到的外力数据***********************************************/
@@ -4682,7 +4725,7 @@ RmArm::RmArm()
     "rm_driver/clear_system_err_result", rclcpp::ParametersQoS());
   Clear_System_Err_Cmd = this->create_subscription<std_msgs::msg::Empty>(
     "rm_driver/clear_system_err_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Arm_Clear_System_Err_Callback, this, std::placeholders::_1),
+    after_amr_startup(&RmArm::Arm_Clear_System_Err_Callback, this),
     sub_opt2);
 /*******************************************************************************end*****************************************************************/
 }
