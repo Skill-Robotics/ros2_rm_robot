@@ -399,8 +399,7 @@ void RmArm::Arm_MoveL_Callback(rm_ros_interfaces::msg::Movel::SharedPtr msg)
   v = msg->speed;
   block = msg->block;
   trajectory_connect = msg->trajectory_connect;
-  // res = Rm_Api.Service_Movel_Cmd(m_sockhand, pose, v ,0, trajectory_connect, block);
-  res = Rm_Api.rm_movel(robot_handle, pose, v, 0, trajectory_connect, block);
+  res = Rm_Api.rm_movel(robot_handle, pose, v, msg->r, trajectory_connect, block);
   movel_data.data = res;
   if (movel_data.data == 0) {
     movel_result.data = true;
